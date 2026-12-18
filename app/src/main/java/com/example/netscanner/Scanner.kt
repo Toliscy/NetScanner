@@ -1,0 +1,139 @@
+package com.example.netscanner
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.io.IOException
+import java.net.ConnectException
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicInteger
+
+data class NetInfo(val address: Inet4Address, val prefix: Int)
+data class Host(
+    val ip: String,
+    val dnsName: String? = null,          // από reverse DNS
+    val mdnsName: String? = null,         // από mDNS (πιο φιλικό, π.χ. "Living Room TV")
+    val latencyMs: Long? = null,          // null = βρέθηκε μόνο μέσω mDNS
+    val services: List<String> = emptyList(),
+) {
+    val displayName: String get() = mdnsName ?: dnsName ?: ip
+}
+data class PortResult(val port: Int, val service: String)
+
+sealed interface ScanEvent {
+    data class Found(val host: Host) : ScanEvent
+    data class Progress(val done: Int, val total: Int) : ScanEvent
+}
+
+object Scanner {
+
+    /** Θύρες που δοκιμάζουμε για να καταλάβουμε αν μια συσκευή είναι "ζωντανή". */
+    private val PROBE_PORTS = intArrayOf(80, 443, 22, 445, 139, 53, 8080, 62078, 7000, 9100)
+
+    /** Συνηθισμένες θύρες για τον έλεγχο μιας συσκευής. */
+    val COMMON_PORTS = linkedMapOf(
+        21 to "FTP", 22 to "SSH", 23 to "Telnet", 25 to "SMTP", 53 to "DNS",
+        80 to "HTTP", 110 to "POP3", 139 to "NetBIOS", 143 to "IMAP", 443 to "HTTPS",
+        445 to "SMB", 554 to "RTSP (κάμερα)", 631 to "IPP (εκτυπωτής)", 1883 to "MQTT",
+        3306 to "MySQL", 3389 to "RDP", 5000 to "UPnP/HTTP", 5900 to "VNC",
+        7000 to "AirPlay", 8000 to "HTTP-alt", 8080 to "HTTP-proxy", 8443 to "HTTPS-alt",
+        9100 to "Εκτυπωτής", 32400 to "Plex", 62078 to "iPhone sync"
+    )
+
+    /** Επιστρέφει τη διεύθυνση της συσκευής μας στο Wi‑Fi/Ethernet, ή null. */
+    fun currentNetwork(context: Context): NetInfo? {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
+        val network = cm.activeNetwork ?: return null
+        val caps = cm.getNetworkCapabilities(network) ?: return null
+        val isLan = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        if (!isLan) return null
+        val link = cm.getLinkProperties(network)?.linkAddresses
+            ?.firstOrNull { it.address is Inet4Address } ?: return null
+        return NetInfo(link.address as Inet4Address, link.prefixLength)
+    }
+
+    /** Όλες οι διευθύνσεις του subnet (μέχρι /24, δηλαδή 254 hosts). */
+    fun hostsOf(net: NetInfo): List<InetAddress> {
+        val prefix = net.prefix.coerceIn(24, 30)
+        val ip = ByteBuffer.wrap(net.address.address).int
+        val base = ip and (-1 shl (32 - prefix))
+        val count = (1 shl (32 - prefix)) - 2
+        return (1..count)
+            .map { base + it }
+            .filter { it != ip }
+            .map { InetAddress.getByAddress(ByteBuffer.allocate(4).putInt(it).array()) }
+    }
+
+    /** Ελέγχει αν υπάρχει συσκευή σε αυτή τη διεύθυνση. Επιστρέφει latency σε ms ή null. */
+    private fun probe(addr: InetAddress, timeoutMs: Int): Long? {
+        val start = System.nanoTime()
+        fun elapsed() = (System.nanoTime() - start) / 1_000_000
+
+        try {
+            if (addr.isReachable(timeoutMs)) return elapsed()
+        } catch (_: IOException) { }
+
+        for (port in PROBE_PORTS) {
+            try {
+                Socket().use { it.connect(InetSocketAddress(addr, port), timeoutMs) }
+                return elapsed()                       // θύρα ανοιχτή → συσκευή υπάρχει
+            } catch (e: ConnectException) {
+                // "Connection refused" σημαίνει ότι η συσκευή απάντησε, άρα υπάρχει
+                if (e.message?.contains("ECONNREFUSED") == true) return elapsed()
+            } catch (_: IOException) { }
+        }
+        return null
+    }
+
+    /** Σαρώνει όλο το subnet παράλληλα και στέλνει αποτελέσματα όπως βρίσκονται. */
+    fun scan(net: NetInfo, parallelism: Int = 64, timeoutMs: Int = 250): Flow<ScanEvent> = channelFlow {
+        val hosts = hostsOf(net)
+        val semaphore = Semaphore(parallelism)
+        val done = AtomicInteger()
+        // Το channelFlow ολοκληρώνεται αυτόματα όταν τελειώσουν όλα τα launch.
+        hosts.forEach { addr ->
+            launch(Dispatchers.IO) {
+                semaphore.withPermit {
+                    probe(addr, timeoutMs)?.let { ms ->
+                        val name = runCatching { addr.canonicalHostName }.getOrNull()
+                            ?.takeIf { it != addr.hostAddress }
+                        send(ScanEvent.Found(Host(ip = addr.hostAddress!!, dnsName = name, latencyMs = ms)))
+                    }
+                    send(ScanEvent.Progress(done.incrementAndGet(), hosts.size))
+                }
+            }
+        }
+    }
+
+    /** Ελέγχει τις συνηθισμένες θύρες μιας συσκευής. */
+    suspend fun scanPorts(ip: String, timeoutMs: Int = 500): List<PortResult> = coroutineScope {
+        val addr = InetAddress.getByName(ip)
+        COMMON_PORTS.map { (port, service) ->
+            async(Dispatchers.IO) {
+                try {
+                    Socket().use { it.connect(InetSocketAddress(addr, port), timeoutMs) }
+                    PortResult(port, service)
+                } catch (_: IOException) {
+                    null
+                }
+            }
+        }.awaitAll().filterNotNull()
+    }
+}
+
+/** Για ταξινόμηση IP αριθμητικά (192.168.1.2 πριν το 192.168.1.10). */
+fun ipSortKey(ip: String): Long = ip.split('.').fold(0L) { acc, part -> acc * 256 + part.toLong() }
