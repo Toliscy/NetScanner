@@ -1,7 +1,6 @@
 package com.example.netscanner
 
 import android.content.Context
-import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -50,28 +49,6 @@ object Traceroute {
         val from = FROM.find(out)?.groupValues?.get(1)
         return Hop(ttl, from, if (from != null) elapsed else null, reached = false)
     }
-}
-
-// ---------------- DNS ----------------
-
-data class DnsResult(
-    val query: String,
-    val addresses: List<String>,
-    val ms: Long,
-    val reverseName: String?,
-    val servers: List<String>,
-)
-
-suspend fun dnsLookup(context: Context, query: String): DnsResult = withContext(Dispatchers.IO) {
-    val q = query.trim()
-    val isIp = Regex("""^\d{1,3}(\.\d{1,3}){3}$""").matches(q)
-    val start = System.nanoTime()
-    val addrs = InetAddress.getAllByName(q)
-    val ms = (System.nanoTime() - start) / 1_000_000
-    val reverse = if (isIp) addrs.firstOrNull()?.canonicalHostName?.takeIf { it != q } else null
-    val cm = context.getSystemService(ConnectivityManager::class.java)
-    val servers = cm?.getLinkProperties(cm.activeNetwork)?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
-    DnsResult(q, addrs.mapNotNull { it.hostAddress }.distinct(), ms, reverse, servers)
 }
 
 // ---------------- Σήμα Wi‑Fi ----------------

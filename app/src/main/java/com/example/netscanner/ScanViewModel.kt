@@ -313,8 +313,8 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
         if (query.isBlank()) return
         _state.update { it.copy(dnsLoading = true, dnsError = null) }
         viewModelScope.launch {
-            runCatching { dnsLookup(getApplication(), query) }
-                .onSuccess { r -> _state.update { it.copy(dnsResult = r, dnsLoading = false) } }
+            runCatching { dnsLookup(getApplication(), query, _state.value.publicIp) }
+                .onSuccess { r -> _state.update { it.copy(dnsResult = r, dnsLoading = false, publicIp = r.publicIp ?: it.publicIp) } }
                 .onFailure { _state.update { it.copy(dnsResult = null, dnsLoading = false, dnsError = "Δεν βρέθηκε: ${query.trim()}") } }
         }
     }

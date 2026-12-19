@@ -145,12 +145,7 @@ fun ToolsScreen(s: UiState, vm: ScanViewModel) {
                 Text(if (s.dnsLoading) "Αναζήτηση…" else "Αναζήτηση")
             }
             s.dnsError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            s.dnsResult?.let { r ->
-                r.reverseName?.let { InfoRow("Όνομα", it) }
-                r.addresses.forEach { Text(it, fontFamily = FontFamily.Monospace) }
-                InfoRow("Χρόνος", "${r.ms} ms")
-                if (r.servers.isNotEmpty()) InfoRow("DNS server", r.servers.joinToString(", "))
-            }
+            s.dnsResult?.let { r -> DnsResultView(r) }
         }
 
         // ----- Traceroute -----
@@ -183,6 +178,57 @@ fun ToolsScreen(s: UiState, vm: ScanViewModel) {
             )
         }
     }
+}
+
+@Composable
+private fun DnsResultView(r: DnsResult) {
+    r.reverseName?.let { InfoRow("Όνομα", it) }
+    r.results.forEach { res ->
+        Column(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(res.label, fontWeight = FontWeight.Medium)
+                Text(res.ms?.let { "$it ms" } ?: "—", fontWeight = FontWeight.Medium)
+            }
+            Text(res.server, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (res.error != null) {
+                Text(res.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            } else {
+                res.addresses.forEach { Text(it, fontFamily = FontFamily.Monospace) }
+                val extra = listOfNotNull(
+                    res.ttl?.let { "TTL ${formatTtl(it)}" },
+                    res.cname?.let { "ψευδώνυμο του $it" },
+                )
+                if (extra.isNotEmpty()) {
+                    Text(extra.joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+    val differ = r.results.filter { it.addresses.isNotEmpty() }.map { it.addresses.toSet() }.distinct().size > 1
+    if (differ) {
+        Text(
+            "ℹ️ Οι servers δίνουν διαφορετικές IP. Είναι φυσιολογικό για μεγάλα sites· για δικό σου όνομα σημαίνει ότι κάποιος έχει ακόμα παλιά τιμή μέχρι να λήξει το TTL.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+    when (r.pointsToPublicIp) {
+        true -> Text("✅ Δείχνει στη δημόσια IP σου (${r.publicIp})", fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.primary)
+        false -> Text(
+            "Δεν δείχνει στη δημόσια IP σου (${r.publicIp}). Αν είναι δικό σου όνομα (π.χ. DuckDNS), δεν έχει ενημερωθεί.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        null -> {}
+    }
+}
+
+private fun formatTtl(sec: Int): String = when {
+    sec < 60 -> "$sec δευτ."
+    sec < 3600 -> "${sec / 60} λεπ."
+    sec < 86_400 -> "${sec / 3600} ώρ."
+    else -> "${sec / 86_400} μέρ."
 }
 
 @Composable
