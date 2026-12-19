@@ -1,39 +1,30 @@
 package com.example.netscanner
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 
@@ -43,109 +34,48 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
-            MaterialTheme(colorScheme = colors) {
-                Surface(Modifier.fillMaxSize()) { ScanScreen() }
-            }
+            MaterialTheme(colorScheme = colors) { App() }
         }
     }
 }
 
 @Composable
-fun ScanScreen(vm: ScanViewModel = viewModel()) {
+fun App(vm: ScanViewModel = viewModel()) {
     val s by vm.state.collectAsStateWithLifecycle()
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    val context = LocalContext.current
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .systemBarsPadding()
-            .padding(16.dp)
-    ) {
-        Text("Σαρωτής δικτύου", style = MaterialTheme.typography.headlineSmall)
-        Text(
-            s.net?.let { "Αυτή η συσκευή: ${it.address.hostAddress}/${it.prefix}" }
-                ?: "Δεν βρέθηκε σύνδεση Wi‑Fi",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        s.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-
-        Spacer(Modifier.height(12.dp))
-        Button(
-            onClick = { if (s.scanning) vm.stopScan() else vm.startScan() },
-            modifier = Modifier.fillMaxWidth()
-        ) { Text(if (s.scanning) "Διακοπή" else "Σάρωση") }
-
-        if (s.scanning) {
-            LinearProgressIndicator(
-                progress = { s.progress },
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-            )
-        }
-
-        Text(
-            "${s.hosts.size} συσκευές",
-            style = MaterialTheme.typography.titleSmall,
-            modifier = Modifier.padding(vertical = 12.dp)
-        )
-
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(s.hosts, key = { it.ip }) { host ->
-                Card(onClick = { vm.openHost(host) }, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp)) {
-                        Text(host.displayName, style = MaterialTheme.typography.titleMedium)
-                        if (host.displayName != host.ip) {
-                            Text(host.ip, style = MaterialTheme.typography.bodySmall)
-                        }
-                        if (host.services.isNotEmpty()) {
-                            Text(
-                                host.services.joinToString(" · "),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        Text(
-                            host.latencyMs?.let { "$it ms" } ?: "βρέθηκε μέσω mDNS",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
+    LaunchedEffect(s.message) {
+        s.message?.let {
+            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+            vm.consumeMessage()
         }
     }
 
-    s.selected?.let { host ->
-        AlertDialog(
-            onDismissRequest = vm::closeHost,
-            confirmButton = { TextButton(onClick = vm::closeHost) { Text("Κλείσιμο") } },
-            title = { Text(host.displayName) },
-            text = {
-                val ports = s.ports
-                Column {
-                Text(host.ip, style = MaterialTheme.typography.bodySmall)
-                if (host.services.isNotEmpty()) {
-                    Text(
-                        "Υπηρεσίες: " + host.services.joinToString(", "),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                Spacer(Modifier.height(12.dp))
-                when {
-                    s.portScanning -> Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(12.dp))
-                        Text("Έλεγχος θυρών…")
-                    }
-                    ports.isNullOrEmpty() -> Text("Δεν βρέθηκαν ανοιχτές θύρες από τις συνηθισμένες.")
-                    else -> Column {
-                        Text("Ανοιχτές θύρες:", style = MaterialTheme.typography.titleSmall)
-                        Spacer(Modifier.height(4.dp))
-                        ports.forEach { Text("${it.port}  ·  ${it.service}") }
-                    }
-                }
-                }
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = tab == 0,
+                    onClick = { tab = 0 },
+                    icon = { Text("📡", fontSize = 20.sp) },
+                    label = { Text("Συσκευές") },
+                )
+                NavigationBarItem(
+                    selected = tab == 1,
+                    onClick = { tab = 1 },
+                    icon = { Text("🧰", fontSize = 20.sp) },
+                    label = { Text("Εργαλεία") },
+                )
             }
-        )
+        }
+    ) { padding ->
+        Box(Modifier.fillMaxSize().padding(padding)) {
+            when {
+                tab == 1 -> ToolsScreen(s, vm)
+                s.selectedIp != null -> DeviceDetailScreen(s, vm)
+                else -> DevicesScreen(s, vm)
+            }
+        }
     }
 }

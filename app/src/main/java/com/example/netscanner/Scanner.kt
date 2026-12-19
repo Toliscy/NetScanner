@@ -7,11 +7,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.ConnectException
 import java.net.Inet4Address
@@ -21,16 +24,24 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
 
-data class NetInfo(val address: Inet4Address, val prefix: Int)
+data class NetInfo(
+    val address: Inet4Address,
+    val prefix: Int,
+    val gateway: String?,                 // IP του router
+) {
+    val ip: String get() = address.hostAddress!!
+    /** Σταθερό αναγνωριστικό του δικτύου, για να κρατάμε χωριστό ιστορικό ανά δίκτυο. */
+    val id: String get() = "${intToIp(networkBase(this, prefix))}/$prefix@${gateway ?: "-"}"
+}
+
 data class Host(
     val ip: String,
     val dnsName: String? = null,          // από reverse DNS
     val mdnsName: String? = null,         // από mDNS (πιο φιλικό, π.χ. "Living Room TV")
     val latencyMs: Long? = null,          // null = βρέθηκε μόνο μέσω mDNS
     val services: List<String> = emptyList(),
-) {
-    val displayName: String get() = mdnsName ?: dnsName ?: ip
-}
+)
+
 data class PortResult(val port: Int, val service: String)
 
 sealed interface ScanEvent {
@@ -53,7 +64,7 @@ object Scanner {
         9100 to "Εκτυπωτής", 32400 to "Plex", 62078 to "iPhone sync"
     )
 
-    /** Επιστρέφει τη διεύθυνση της συσκευής μας στο Wi‑Fi/Ethernet, ή null. */
+    /** Επιστρέφει τα στοιχεία του Wi‑Fi/Ethernet που είμαστε συνδεδεμένοι, ή null. */
     fun currentNetwork(context: Context): NetInfo? {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
         val network = cm.activeNetwork ?: return null
@@ -61,25 +72,36 @@ object Scanner {
         val isLan = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
         if (!isLan) return null
-        val link = cm.getLinkProperties(network)?.linkAddresses
-            ?.firstOrNull { it.address is Inet4Address } ?: return null
-        return NetInfo(link.address as Inet4Address, link.prefixLength)
+        val props = cm.getLinkProperties(network) ?: return null
+        val link = props.linkAddresses.firstOrNull { it.address is Inet4Address } ?: return null
+        val gateway = props.routes
+            .firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
+            ?.gateway?.hostAddress
+        return NetInfo(link.address as Inet4Address, link.prefixLength, gateway)
     }
 
-    /** Όλες οι διευθύνσεις του subnet (μέχρι /24, δηλαδή 254 hosts). */
+    /** Όλες οι διευθύνσεις του subnet (μέχρι /24, δηλαδή 254 hosts), χωρίς τη δική μας. */
     fun hostsOf(net: NetInfo): List<InetAddress> {
         val prefix = net.prefix.coerceIn(24, 30)
-        val ip = ByteBuffer.wrap(net.address.address).int
-        val base = ip and (-1 shl (32 - prefix))
+        val own = ipToInt(net.address)
+        val base = networkBase(net, prefix)
         val count = (1 shl (32 - prefix)) - 2
         return (1..count)
             .map { base + it }
-            .filter { it != ip }
+            .filter { it != own }
             .map { InetAddress.getByAddress(ByteBuffer.allocate(4).putInt(it).array()) }
     }
 
+    /** Η διεύθυνση broadcast του δικτύου (π.χ. 192.168.1.255), για το Wake‑on‑LAN. */
+    fun broadcastOf(net: NetInfo): InetAddress {
+        val prefix = net.prefix.coerceIn(0, 32)
+        val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix))
+        val bcast = (ipToInt(net.address) and mask) or mask.inv()
+        return InetAddress.getByAddress(ByteBuffer.allocate(4).putInt(bcast).array())
+    }
+
     /** Ελέγχει αν υπάρχει συσκευή σε αυτή τη διεύθυνση. Επιστρέφει latency σε ms ή null. */
-    private fun probe(addr: InetAddress, timeoutMs: Int): Long? {
+    fun probe(addr: InetAddress, timeoutMs: Int): Long? {
         val start = System.nanoTime()
         fun elapsed() = (System.nanoTime() - start) / 1_000_000
 
@@ -133,7 +155,26 @@ object Scanner {
             }
         }.awaitAll().filterNotNull()
     }
+
+    /** "Ping" μιας συσκευής: στέλνει [count] δοκιμές και επιστρέφει τον χρόνο της καθεμιάς (null = χωρίς απάντηση). */
+    fun ping(ip: String, count: Int = 4, timeoutMs: Int = 1_000): Flow<Long?> = flow {
+        val addr = withContext(Dispatchers.IO) { InetAddress.getByName(ip) }
+        repeat(count) { i ->
+            emit(withContext(Dispatchers.IO) { probe(addr, timeoutMs) })
+            if (i < count - 1) delay(400)
+        }
+    }
+}
+
+private fun ipToInt(addr: InetAddress): Int = ByteBuffer.wrap(addr.address).int
+
+private fun intToIp(value: Int): String =
+    InetAddress.getByAddress(ByteBuffer.allocate(4).putInt(value).array()).hostAddress!!
+
+private fun networkBase(net: NetInfo, prefix: Int): Int {
+    val mask = if (prefix <= 0) 0 else (-1 shl (32 - prefix.coerceAtMost(32)))
+    return ipToInt(net.address) and mask
 }
 
 /** Για ταξινόμηση IP αριθμητικά (192.168.1.2 πριν το 192.168.1.10). */
-fun ipSortKey(ip: String): Long = ip.split('.').fold(0L) { acc, part -> acc * 256 + part.toLong() }
+fun ipSortKey(ip: String): Long = ip.split('.').fold(0L) { acc, part -> acc * 256 + (part.toLongOrNull() ?: 0) }

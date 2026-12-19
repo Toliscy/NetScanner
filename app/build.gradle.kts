@@ -12,8 +12,21 @@ android {
         applicationId = "com.example.netscanner"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+    }
+
+    // Σταθερό κλειδί υπογραφής από το GitHub (secret), ώστε κάθε νέο APK να
+    // εγκαθίσταται πάνω στο παλιό. Τοπικά χρησιμοποιείται το κανονικό debug κλειδί.
+    signingConfigs {
+        getByName("debug") {
+            System.getenv("KEYSTORE_FILE")?.let { path ->
+                storeFile = file(path)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
     }
 
     buildFeatures { compose = true }

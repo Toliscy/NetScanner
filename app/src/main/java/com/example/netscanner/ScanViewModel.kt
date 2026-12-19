@@ -1,8 +1,10 @@
 package com.example.netscanner
 
 import android.app.Application
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,23 +12,84 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+data class SpeedState(
+    val running: Boolean = false,
+    val phase: String? = null,
+    val pingMs: Long? = null,
+    val downMbps: Double? = null,
+    val upMbps: Double? = null,
+    val liveMbps: Double? = null,
+    val error: String? = null,
+)
+
 data class UiState(
     val net: NetInfo? = null,
+    // Σάρωση
     val scanning: Boolean = false,
     val progress: Float = 0f,
+    val hasScanned: Boolean = false,
     val hosts: List<Host> = emptyList(),
+    // Ιστορικό
+    val saved: Map<String, SavedDevice> = emptyMap(),
+    val knownBefore: Set<String> = emptySet(),
     val error: String? = null,
-    val selected: Host? = null,
+    // Οθόνη συσκευής
+    val selectedIp: String? = null,
     val portScanning: Boolean = false,
     val ports: List<PortResult>? = null,
+    val pinging: Boolean = false,
+    val pingResults: List<Long?> = emptyList(),
+    // Εργαλεία
+    val publicIp: String? = null,
+    val publicIpLoading: Boolean = false,
+    val speed: SpeedState = SpeedState(),
+    // Μήνυμα για Toast
+    val message: String? = null,
 )
+
+fun UiState.hostOf(ip: String): Host? = hosts.firstOrNull { it.ip == ip }
+
+/** Το όνομα που δείχνουμε: πρώτα αυτό που έδωσε ο χρήστης, μετά mDNS, DNS, το τελευταίο γνωστό. */
+fun UiState.nameOf(ip: String): String {
+    val s = saved[ip]
+    val h = hostOf(ip)
+    return s?.customName ?: h?.mdnsName ?: h?.dnsName ?: s?.lastName ?: ip
+}
+
+fun UiState.kindOf(ip: String): DeviceKind = classify(ip, hostOf(ip), saved[ip], net)
+
+/** Καινούρια = δεν την είχαμε δει ποτέ σε αυτό το δίκτυο (από τη 2η σάρωση και μετά). */
+fun UiState.isNew(ip: String): Boolean =
+    knownBefore.isNotEmpty() && ip !in knownBefore && hostOf(ip) != null
 
 class ScanViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val _state = MutableStateFlow(UiState(net = Scanner.currentNetwork(app)))
+    private val store = DeviceStore(app)
+
+    private val _state = MutableStateFlow(initialState())
     val state = _state.asStateFlow()
 
     private var scanJob: Job? = null
+    private var portJob: Job? = null
+    private var pingJob: Job? = null
+    private var speedJob: Job? = null
+
+    private fun initialState(): UiState {
+        val net = Scanner.currentNetwork(getApplication())
+        return UiState(net = net, saved = net?.let { store.load(it.id) }.orEmpty())
+    }
+
+    /** Ξαναδιαβάζει το δίκτυο (π.χ. αν άλλαξες Wi‑Fi). */
+    fun refreshNetwork() {
+        val net = Scanner.currentNetwork(getApplication())
+        _state.update {
+            if (net?.id == it.net?.id) it.copy(net = net)
+            else it.copy(net = net, saved = net?.let { n -> store.load(n.id) }.orEmpty(),
+                hosts = emptyList(), hasScanned = false, knownBefore = emptySet())
+        }
+    }
+
+    // ---------------- Σάρωση ----------------
 
     fun startScan() {
         val net = Scanner.currentNetwork(getApplication())
@@ -35,14 +98,20 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         scanJob?.cancel()
-        _state.value = UiState(net = net, scanning = true)
-        val ownIp = net.address.hostAddress
+        val saved = if (net.id == _state.value.net?.id) _state.value.saved else store.load(net.id)
+        val self = Host(ip = net.ip, dnsName = Build.MODEL, latencyMs = 0)
+        _state.update {
+            it.copy(
+                net = net, scanning = true, progress = 0f, error = null,
+                hosts = listOf(self), saved = saved, knownBefore = saved.keys,
+            )
+        }
+
         scanJob = viewModelScope.launch {
             // Το mDNS τρέχει παράλληλα με τη σάρωση IP.
             val mdnsJob = launch {
                 MdnsDiscovery.discover(getApplication()).collect { svc ->
-                    if (svc.ip == ownIp) return@collect
-                    upsert(svc.ip) { old ->
+                    upsertHost(svc.ip) { old ->
                         val base = old ?: Host(ip = svc.ip)
                         base.copy(
                             mdnsName = base.mdnsName ?: svc.name,
@@ -54,7 +123,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
 
             Scanner.scan(net).collect { event ->
                 when (event) {
-                    is ScanEvent.Found -> upsert(event.host.ip) { old ->
+                    is ScanEvent.Found -> upsertHost(event.host.ip) { old ->
                         old?.copy(dnsName = event.host.dnsName, latencyMs = event.host.latencyMs)
                             ?: event.host
                     }
@@ -66,39 +135,156 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
 
             delay(2_000)          // λίγος χρόνος ακόμα για καθυστερημένες απαντήσεις mDNS
             mdnsJob.cancel()
-            _state.update { it.copy(scanning = false) }
-        }
-    }
-
-    /** Προσθέτει ή ενημερώνει μια συσκευή στη λίστα, ενώνοντας τα στοιχεία της. */
-    private fun upsert(ip: String, transform: (Host?) -> Host) {
-        _state.update { s ->
-            val old = s.hosts.firstOrNull { it.ip == ip }
-            val updated = transform(old)
-            val hosts = (s.hosts.filterNot { it.ip == ip } + updated).sortedBy { ipSortKey(it.ip) }
-            s.copy(
-                hosts = hosts,
-                selected = if (s.selected?.ip == ip) updated else s.selected,
-            )
+            finishScan()
         }
     }
 
     fun stopScan() {
         scanJob?.cancel()
-        _state.update { it.copy(scanning = false) }
+        finishScan()
     }
 
-    fun openHost(host: Host) {
-        _state.update { it.copy(selected = host, ports = null, portScanning = true) }
+    private fun finishScan() {
+        _state.update { it.copy(scanning = false, hasScanned = true) }
+        rememberHosts()
+    }
+
+    private fun upsertHost(ip: String, transform: (Host?) -> Host) {
+        _state.update { s ->
+            val old = s.hostOf(ip)
+            val updated = transform(old)
+            s.copy(hosts = (s.hosts.filterNot { it.ip == ip } + updated).sortedBy { ipSortKey(it.ip) })
+        }
+    }
+
+    /** Γράφει στο ιστορικό όσες συσκευές βρέθηκαν τώρα. */
+    private fun rememberHosts() {
+        val s = _state.value
+        val net = s.net ?: return
+        val now = System.currentTimeMillis()
+        val saved = s.saved.toMutableMap()
+        s.hosts.forEach { h ->
+            val old = saved[h.ip] ?: SavedDevice(ip = h.ip, firstSeen = now, lastSeen = now)
+            saved[h.ip] = old.copy(
+                lastSeen = now,
+                lastName = h.mdnsName ?: h.dnsName ?: old.lastName,
+                kind = classify(h.ip, h, old, net).name,
+            )
+        }
+        store.save(net.id, saved)
+        _state.update { it.copy(saved = saved) }
+    }
+
+    private fun editSaved(ip: String, transform: (SavedDevice) -> SavedDevice) {
+        val net = _state.value.net ?: return
+        val now = System.currentTimeMillis()
+        val saved = _state.value.saved.toMutableMap()
+        saved[ip] = transform(saved[ip] ?: SavedDevice(ip = ip, firstSeen = now, lastSeen = now))
+        store.save(net.id, saved)
+        _state.update { it.copy(saved = saved) }
+    }
+
+    // ---------------- Οθόνη συσκευής ----------------
+
+    fun openHost(ip: String) {
+        pingJob?.cancel()
+        _state.update { it.copy(selectedIp = ip, ports = null, pingResults = emptyList(), pinging = false) }
+        if (_state.value.hostOf(ip) != null) scanPorts() else _state.update { it.copy(portScanning = false) }
+    }
+
+    fun closeHost() {
+        portJob?.cancel(); pingJob?.cancel()
+        _state.update { it.copy(selectedIp = null, ports = null, portScanning = false, pinging = false) }
+    }
+
+    fun scanPorts() {
+        val ip = _state.value.selectedIp ?: return
+        portJob?.cancel()
+        _state.update { it.copy(portScanning = true, ports = null) }
+        portJob = viewModelScope.launch {
+            val ports = Scanner.scanPorts(ip)
+            _state.update { if (it.selectedIp == ip) it.copy(ports = ports, portScanning = false) else it }
+        }
+    }
+
+    fun ping() {
+        val ip = _state.value.selectedIp ?: return
+        pingJob?.cancel()
+        _state.update { it.copy(pinging = true, pingResults = emptyList()) }
+        pingJob = viewModelScope.launch {
+            Scanner.ping(ip).collect { ms ->
+                _state.update { if (it.selectedIp == ip) it.copy(pingResults = it.pingResults + ms) else it }
+            }
+            _state.update { it.copy(pinging = false) }
+        }
+    }
+
+    fun updateDevice(ip: String, name: String, notes: String) {
+        editSaved(ip) { it.copy(customName = name.trim().ifEmpty { null }, notes = notes.trim().ifEmpty { null }) }
+        toast("Αποθηκεύτηκε")
+    }
+
+    fun wake(ip: String, mac: String) {
+        val net = _state.value.net ?: return toast("Σύνδεσου πρώτα σε Wi‑Fi")
+        if (!NetTools.isValidMac(mac)) return toast("Η MAC πρέπει να είναι σαν AA:BB:CC:DD:EE:FF")
+        val clean = mac.trim().uppercase().replace('-', ':')
+        editSaved(ip) { it.copy(mac = clean) }
         viewModelScope.launch {
-            val ports = Scanner.scanPorts(host.ip)
-            _state.update {
-                if (it.selected?.ip == host.ip) it.copy(ports = ports, portScanning = false) else it
+            runCatching { NetTools.wakeOnLan(clean, Scanner.broadcastOf(net)) }
+                .onSuccess { toast("Στάλθηκε σήμα αφύπνισης") }
+                .onFailure { toast("Αποτυχία: ${it.message}") }
+        }
+    }
+
+    fun forget(ip: String) {
+        val net = _state.value.net ?: return
+        val saved = _state.value.saved - ip
+        store.save(net.id, saved)
+        _state.update { it.copy(saved = saved, knownBefore = it.knownBefore - ip) }
+        closeHost()
+        toast("Διαγράφηκε από το ιστορικό")
+    }
+
+    // ---------------- Εργαλεία ----------------
+
+    fun fetchPublicIp() {
+        _state.update { it.copy(publicIpLoading = true) }
+        viewModelScope.launch {
+            val ip = runCatching { NetTools.publicIp() }.getOrNull()
+            _state.update { it.copy(publicIp = ip ?: it.publicIp, publicIpLoading = false) }
+            if (ip == null) toast("Δεν βρέθηκε. Έχεις ίντερνετ;")
+        }
+    }
+
+    fun startSpeedTest() {
+        speedJob?.cancel()
+        _state.update { it.copy(speed = SpeedState(running = true, phase = "Ping")) }
+        fun speed(f: (SpeedState) -> SpeedState) = _state.update { it.copy(speed = f(it.speed)) }
+
+        speedJob = viewModelScope.launch {
+            try {
+                val ping = NetTools.latency()
+                speed { it.copy(pingMs = ping, phase = "Λήψη") }
+                val down = NetTools.download { live -> speed { it.copy(liveMbps = live) } }
+                speed { it.copy(downMbps = down, liveMbps = null, phase = "Αποστολή") }
+                val up = NetTools.upload(NetTools.uploadSizeFor(down)) { live -> speed { it.copy(liveMbps = live) } }
+                speed { it.copy(upMbps = up, liveMbps = null, phase = null, running = false) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                speed { it.copy(running = false, phase = null, liveMbps = null, error = "Αποτυχία: ${e.message ?: "χωρίς σύνδεση"}") }
             }
         }
     }
 
-    fun closeHost() {
-        _state.update { it.copy(selected = null, ports = null, portScanning = false) }
+    fun stopSpeedTest() {
+        speedJob?.cancel()
+        _state.update { it.copy(speed = it.speed.copy(running = false, phase = null, liveMbps = null)) }
     }
+
+    // ---------------- Μηνύματα ----------------
+
+    private fun toast(msg: String) = _state.update { it.copy(message = msg) }
+
+    fun consumeMessage() = _state.update { it.copy(message = null) }
 }
