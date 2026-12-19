@@ -1,7 +1,6 @@
 package com.example.netscanner
 
 import android.app.Application
-import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -12,6 +11,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import androidx.glance.appwidget.updateAll
+import kotlinx.coroutines.flow.catch
 
 data class SpeedState(
     val running: Boolean = false,
@@ -45,6 +46,18 @@ data class UiState(
     val publicIp: String? = null,
     val publicIpLoading: Boolean = false,
     val speed: SpeedState = SpeedState(),
+    val dnsLoading: Boolean = false,
+    val dnsResult: DnsResult? = null,
+    val dnsError: String? = null,
+    val tracing: Boolean = false,
+    val hops: List<Hop> = emptyList(),
+    val traceError: String? = null,
+    // Ποιος είναι σπίτι
+    val presence: Presence = Presence(),
+    // Αυτόματη σάρωση
+    val bgScan: Boolean = false,
+    val bgInterval: Int = 30,
+    val notifyNew: Boolean = true,
     // Μήνυμα για Toast
     val message: String? = null,
 )
@@ -74,6 +87,8 @@ fun UiState.isNew(ip: String): Boolean =
 class ScanViewModel(app: Application) : AndroidViewModel(app) {
 
     private val store = DeviceStore(app)
+    private val presenceStore = PresenceStore(app)
+    private val settings = AppSettings(app)
 
     private val _state = MutableStateFlow(initialState())
     val state = _state.asStateFlow()
@@ -82,6 +97,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
     private var portJob: Job? = null
     private var pingJob: Job? = null
     private var speedJob: Job? = null
+    private var traceJob: Job? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) { VendorDb.load(app) }
@@ -92,8 +108,33 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
         return UiState(
             net = net,
             saved = net?.let { store.load(it.id) }.orEmpty(),
+            presence = net?.let { presenceStore.load(it.id) } ?: Presence(),
             routerMac = readRouterMac(getApplication()),
+            bgScan = settings.backgroundScan,
+            bgInterval = settings.intervalMin,
+            notifyNew = settings.notifyNew,
         )
+    }
+
+    /**
+     * Ξαναδιαβάζει δίκτυο, ιστορικό και παρουσία από τον δίσκο — π.χ. όταν ανοίγεις την εφαρμογή
+     * αφού έχει γίνει σάρωση στο παρασκήνιο.
+     */
+    fun reloadFromDisk() {
+        if (_state.value.scanning) return
+        val net = Scanner.currentNetwork(getApplication())
+        _state.update {
+            val sameNet = net?.id == it.net?.id
+            it.copy(
+                net = net,
+                saved = net?.let { n -> store.load(n.id) }.orEmpty(),
+                presence = net?.let { n -> presenceStore.load(n.id) } ?: Presence(),
+                routerMac = readRouterMac(getApplication()) ?: it.routerMac.takeIf { sameNet },
+                hosts = if (sameNet) it.hosts else emptyList(),
+                hasScanned = sameNet && it.hasScanned,
+                knownBefore = if (sameNet) it.knownBefore else emptySet(),
+            )
+        }
     }
 
     /** Διαβάζει τη MAC του router (αν έχει δοθεί άδεια τοποθεσίας). */
@@ -102,16 +143,6 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(routerMac = mac ?: it.routerMac) }
         if (mac != null) _state.value.net?.gateway?.let { gw -> editSaved(gw) { it.copy(mac = it.mac ?: mac) } }
         if (userAsked && mac == null) toast("Άνοιξε την Τοποθεσία στο κινητό και ξαναδοκίμασε")
-    }
-
-    /** Ξαναδιαβάζει το δίκτυο (π.χ. αν άλλαξες Wi‑Fi). */
-    fun refreshNetwork() {
-        val net = Scanner.currentNetwork(getApplication())
-        _state.update {
-            if (net?.id == it.net?.id) it.copy(net = net)
-            else it.copy(net = net, saved = net?.let { n -> store.load(n.id) }.orEmpty(),
-                hosts = emptyList(), hasScanned = false, knownBefore = emptySet())
-        }
     }
 
     // ---------------- Σάρωση ----------------
@@ -123,8 +154,8 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         scanJob?.cancel()
-        val saved = if (net.id == _state.value.net?.id) _state.value.saved else store.load(net.id)
-        val self = Host(ip = net.ip, dnsName = Build.MODEL, latencyMs = 0)
+        val saved = store.load(net.id)
+        val self = ScanEngine.selfHost(net)
         _state.update {
             it.copy(
                 net = net, scanning = true, progress = 0f, error = null,
@@ -137,27 +168,13 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
             // Το mDNS τρέχει παράλληλα με τη σάρωση IP.
             val mdnsJob = launch {
                 MdnsDiscovery.discover(getApplication()).collect { svc ->
-                    upsertHost(svc.ip) { old ->
-                        val base = old ?: Host(ip = svc.ip)
-                        base.copy(
-                            mdnsName = base.mdnsName ?: svc.name,
-                            services = (base.services + svc.label).distinct(),
-                            mac = base.mac ?: svc.mac,
-                        )
-                    }
+                    upsertHost(svc.ip) { old -> ScanEngine.mergeMdns(old, svc) }
                 }
             }
 
             Scanner.scan(net).collect { event ->
                 when (event) {
-                    is ScanEvent.Found -> upsertHost(event.host.ip) { old ->
-                        old?.copy(
-                            dnsName = event.host.dnsName,
-                            latencyMs = event.host.latencyMs,
-                            netbiosName = event.host.netbiosName ?: old.netbiosName,
-                            mac = old.mac ?: event.host.mac,
-                        ) ?: event.host
-                    }
+                    is ScanEvent.Found -> upsertHost(event.host.ip) { old -> ScanEngine.mergeFound(old, event.host) }
                     is ScanEvent.Progress -> _state.update {
                         it.copy(progress = event.done / event.total.toFloat())
                     }
@@ -188,24 +205,13 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Γράφει στο ιστορικό όσες συσκευές βρέθηκαν τώρα. */
+    /** Γράφει στο ιστορικό και στην παρουσία όσες συσκευές βρέθηκαν τώρα, και ενημερώνει το widget. */
     private fun rememberHosts() {
         val s = _state.value
         val net = s.net ?: return
-        val now = System.currentTimeMillis()
-        val saved = s.saved.toMutableMap()
-        s.hosts.forEach { h ->
-            val old = saved[h.ip] ?: SavedDevice(ip = h.ip, firstSeen = now, lastSeen = now)
-            val mac = h.mac ?: s.routerMac?.takeIf { h.ip == net.gateway }
-            saved[h.ip] = old.copy(
-                lastSeen = now,
-                lastName = h.mdnsName ?: h.netbiosName ?: h.dnsName ?: old.lastName,
-                kind = classify(h.ip, h, old, net, mac?.let { VendorDb.vendorOf(it) }).name,
-                mac = old.mac ?: mac,
-            )
-        }
-        store.save(net.id, saved)
-        _state.update { it.copy(saved = saved) }
+        val result = ScanEngine.record(getApplication(), net, s.hosts, s.routerMac)
+        _state.update { it.copy(saved = result.saved, presence = result.presence) }
+        viewModelScope.launch { runCatching { NetWidget().updateAll(getApplication()) } }
     }
 
     private fun editSaved(ip: String, transform: (SavedDevice) -> SavedDevice) {
@@ -278,7 +284,57 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
         toast("Διαγράφηκε από το ιστορικό")
     }
 
+    fun setTracked(ip: String, tracked: Boolean) {
+        editSaved(ip) { it.copy(tracked = tracked) }
+    }
+
+    // ---------------- Αυτόματη σάρωση ----------------
+
+    fun setBackgroundScan(enabled: Boolean) {
+        settings.backgroundScan = enabled
+        BackgroundScan.apply(getApplication())
+        _state.update { it.copy(bgScan = enabled) }
+    }
+
+    fun setInterval(minutes: Int) {
+        settings.intervalMin = minutes
+        BackgroundScan.apply(getApplication())
+        _state.update { it.copy(bgInterval = minutes) }
+    }
+
+    fun setNotifyNew(enabled: Boolean) {
+        settings.notifyNew = enabled
+        _state.update { it.copy(notifyNew = enabled) }
+    }
+
     // ---------------- Εργαλεία ----------------
+
+    fun lookupDns(query: String) {
+        if (query.isBlank()) return
+        _state.update { it.copy(dnsLoading = true, dnsError = null) }
+        viewModelScope.launch {
+            runCatching { dnsLookup(getApplication(), query) }
+                .onSuccess { r -> _state.update { it.copy(dnsResult = r, dnsLoading = false) } }
+                .onFailure { _state.update { it.copy(dnsResult = null, dnsLoading = false, dnsError = "Δεν βρέθηκε: ${query.trim()}") } }
+        }
+    }
+
+    fun startTrace(host: String) {
+        if (host.isBlank()) return
+        traceJob?.cancel()
+        _state.update { it.copy(tracing = true, hops = emptyList(), traceError = null) }
+        traceJob = viewModelScope.launch {
+            Traceroute.run(host.trim())
+                .catch { e -> _state.update { it.copy(traceError = "Αποτυχία: ${e.message ?: "άγνωστο σφάλμα"}") } }
+                .collect { hop -> _state.update { it.copy(hops = it.hops + hop) } }
+            _state.update { it.copy(tracing = false) }
+        }
+    }
+
+    fun stopTrace() {
+        traceJob?.cancel()
+        _state.update { it.copy(tracing = false) }
+    }
 
     fun fetchPublicIp() {
         _state.update { it.copy(publicIpLoading = true) }

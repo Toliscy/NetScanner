@@ -28,6 +28,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -153,6 +154,18 @@ fun DeviceDetailScreen(s: UiState, vm: ScanViewModel) {
                         Toast.makeText(context, "Δεν βρέθηκε browser", Toast.LENGTH_SHORT).show()
                     }
                 }) { Text("Άνοιγμα σελίδας") }
+            }
+        }
+
+        // ----- Παρακολούθηση παρουσίας -----
+        if (kind != DeviceKind.THIS && kind != DeviceKind.ROUTER) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Παρακολούθηση στο «Σπίτι»")
+                    Text("Δες πότε έρχεται και φεύγει", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = saved?.tracked == true, onCheckedChange = { vm.setTracked(ip, it) })
             }
         }
 

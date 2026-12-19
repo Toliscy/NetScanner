@@ -12,7 +12,8 @@ data class SavedDevice(
     val kind: String? = null,         // τελευταίο DeviceKind, για όταν είναι εκτός σύνδεσης
     val customName: String? = null,   // όνομα που έδωσε ο χρήστης
     val notes: String? = null,
-    val mac: String? = null,          // για Wake‑on‑LAN (το γράφει ο χρήστης)
+    val mac: String? = null,          // για Wake‑on‑LAN (το γράφει ο χρήστης ή βρέθηκε αυτόματα)
+    val tracked: Boolean = false,     // εμφανίζεται στο «Ποιος είναι σπίτι»
 )
 
 /**
@@ -47,6 +48,7 @@ private fun SavedDevice.toJson() = JSONObject().apply {
     customName?.let { put("customName", it) }
     notes?.let { put("notes", it) }
     mac?.let { put("mac", it) }
+    if (tracked) put("tracked", true)
 }
 
 private fun JSONObject.str(key: String): String? = if (has(key) && !isNull(key)) getString(key) else null
@@ -60,4 +62,5 @@ private fun JSONObject.toDevice(ip: String) = SavedDevice(
     customName = str("customName"),
     notes = str("notes"),
     mac = str("mac"),
+    tracked = optBoolean("tracked", false),
 )

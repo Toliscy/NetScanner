@@ -38,7 +38,7 @@ object NetTools {
         (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 15_000
-            setRequestProperty("User-Agent", "NetScanner/1.3 (Android)")
+            setRequestProperty("User-Agent", "NetScanner/1.4 (Android)")
         }
 
     private fun mbps(bytes: Long, nanos: Long): Double =

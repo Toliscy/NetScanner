@@ -25,6 +25,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 
@@ -39,11 +41,21 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private val TABS = listOf(
+    "📡" to "Συσκευές",
+    "🏠" to "Σπίτι",
+    "📶" to "Σήμα",
+    "🧰" to "Εργαλεία",
+)
+
 @Composable
 fun App(vm: ScanViewModel = viewModel()) {
     val s by vm.state.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val context = LocalContext.current
+
+    // Όταν ξανανοίγεις την εφαρμογή, φέρνει ό,τι βρήκε η σάρωση στο παρασκήνιο.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.reloadFromDisk() }
 
     LaunchedEffect(s.message) {
         s.message?.let {
@@ -55,26 +67,23 @@ fun App(vm: ScanViewModel = viewModel()) {
     Scaffold(
         bottomBar = {
             NavigationBar {
-                NavigationBarItem(
-                    selected = tab == 0,
-                    onClick = { tab = 0 },
-                    icon = { Text("📡", fontSize = 20.sp) },
-                    label = { Text("Συσκευές") },
-                )
-                NavigationBarItem(
-                    selected = tab == 1,
-                    onClick = { tab = 1 },
-                    icon = { Text("🧰", fontSize = 20.sp) },
-                    label = { Text("Εργαλεία") },
-                )
+                TABS.forEachIndexed { i, (icon, label) ->
+                    NavigationBarItem(
+                        selected = tab == i,
+                        onClick = { tab = i },
+                        icon = { Text(icon, fontSize = 20.sp) },
+                        label = { Text(label) },
+                    )
+                }
             }
         }
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
-            when {
-                tab == 1 -> ToolsScreen(s, vm)
-                s.selectedIp != null -> DeviceDetailScreen(s, vm)
-                else -> DevicesScreen(s, vm)
+            when (tab) {
+                1 -> HomeScreen(s, vm, openDevice = { ip -> vm.openHost(ip); tab = 0 })
+                2 -> SignalScreen()
+                3 -> ToolsScreen(s, vm)
+                else -> if (s.selectedIp != null) DeviceDetailScreen(s, vm) else DevicesScreen(s, vm)
             }
         }
     }
