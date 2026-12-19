@@ -267,7 +267,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
                 speed { it.copy(pingMs = ping, phase = "Λήψη") }
                 val down = NetTools.download { live -> speed { it.copy(liveMbps = live) } }
                 speed { it.copy(downMbps = down, liveMbps = null, phase = "Αποστολή") }
-                val up = NetTools.upload(NetTools.uploadSizeFor(down)) { live -> speed { it.copy(liveMbps = live) } }
+                val up = NetTools.upload { live -> speed { it.copy(liveMbps = live) } }
                 speed { it.copy(upMbps = up, liveMbps = null, phase = null, running = false) }
             } catch (e: CancellationException) {
                 throw e

@@ -64,7 +64,9 @@ fun ToolsScreen(s: UiState, vm: ScanViewModel) {
                 Text(if (sp.running) "Διακοπή" else "Έναρξη τεστ")
             }
             Text(
-                "Μετράει μέσω των servers της Cloudflare και διαρκεί περίπου 15 δευτερόλεπτα. Αν δεν είσαι σε Wi‑Fi, καταναλώνει δεδομένα κινητής.",
+                "Μετράει με 4 παράλληλες συνδέσεις στους servers της Cloudflare, 10 δευτ. για λήψη και 10 για αποστολή. " +
+                    "Μικρές διαφορές από τεστ σε τεστ είναι φυσιολογικές (Wi‑Fi, άλλες συσκευές). " +
+                    "Σε γρήγορη σύνδεση μπορεί να χρησιμοποιήσει πάνω από 100 MB.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
