@@ -17,7 +17,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 
 /** Μια υπηρεσία που ανακοινώνει μια συσκευή μέσω mDNS/Bonjour. */
-data class MdnsService(val ip: String, val name: String, val label: String)
+data class MdnsService(val ip: String, val name: String, val label: String, val mac: String? = null)
 
 object MdnsDiscovery {
 
@@ -62,7 +62,7 @@ object MdnsDiscovery {
                             withTimeoutOrNull(3_000) { resolve(nsd, info) }
                         } ?: return@launch
                         val ip = resolved.ipv4() ?: return@launch
-                        trySend(MdnsService(ip, friendlyName(resolved), label))
+                        trySend(MdnsService(ip, friendlyName(resolved), label, macOf(resolved)))
                     }
                 }
                 override fun onServiceLost(info: NsdServiceInfo) {}
@@ -100,6 +100,18 @@ object MdnsDiscovery {
         }
 
     private val ESCAPE = Regex("""\\(\d{3})""")
+    private val RAOP_MAC = Regex("^([0-9A-Fa-f]{12})@")                           // AirPlay ήχου: "AABBCCDDEEFF@Όνομα"
+    private val BRACKET_MAC = Regex("\\s*\\[([0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5})]")  // Linux: "όνομα [aa:bb:cc:dd:ee:ff]"
+
+    /** Μερικές συσκευές ανακοινώνουν τη MAC τους μέσα στο mDNS. */
+    private fun macOf(info: NsdServiceInfo): String? {
+        val name = info.serviceName
+        RAOP_MAC.find(name)?.let { return it.groupValues[1].chunked(2).joinToString(":").uppercase() }
+        BRACKET_MAC.find(name)?.let { return it.groupValues[1].uppercase() }
+        info.attributes["deviceid"]?.let { String(it, Charsets.UTF_8) }   // AirPlay
+            ?.takeIf { NetTools.isValidMac(it) }?.let { return it.uppercase() }
+        return null
+    }
 
     private fun friendlyName(info: NsdServiceInfo): String {
         // Τα Chromecast/Google TV έχουν το φιλικό όνομα στο TXT πεδίο "fn".
@@ -108,5 +120,7 @@ object MdnsDiscovery {
         return info.serviceName
             .substringAfter('@')
             .replace(ESCAPE) { it.groupValues[1].toInt().toChar().toString() } // π.χ. \032 → κενό
+            .replace(BRACKET_MAC, "")
+            .trim()
     }
 }

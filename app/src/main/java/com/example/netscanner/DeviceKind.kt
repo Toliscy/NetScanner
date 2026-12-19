@@ -31,10 +31,11 @@ private val NAME_RULES: List<Pair<Regex, DeviceKind>> = listOf(
     Regex("synology|diskstation|qnap|\\bnas\\b") to DeviceKind.STORAGE,
     Regex("shelly|tasmota|esp[-_]?(8266|32)?|tuya|philips-hue|hue-bridge|smartthings|plug|bulb|tapo|sonoff") to DeviceKind.SMART_HOME,
     Regex("macbook|imac|mac-?mini|desktop|laptop|\\bpc\\b|windows|thinkpad|ubuntu|raspberry") to DeviceKind.COMPUTER,
+    Regex("\\bapple\\b") to DeviceKind.APPLE,
 )
 
 /** Μαντεύει το είδος της συσκευής από τις υπηρεσίες mDNS και το όνομά της. */
-fun classify(ip: String, host: Host?, saved: SavedDevice?, net: NetInfo?): DeviceKind {
+fun classify(ip: String, host: Host?, saved: SavedDevice?, net: NetInfo?, vendor: String? = null): DeviceKind {
     if (net != null && ip == net.gateway) return DeviceKind.ROUTER
     if (net != null && ip == net.ip) return DeviceKind.THIS
 
@@ -45,7 +46,7 @@ fun classify(ip: String, host: Host?, saved: SavedDevice?, net: NetInfo?): Devic
         services.any { it == "HomeKit" } -> return DeviceKind.SMART_HOME
     }
 
-    val name = listOfNotNull(saved?.customName, host?.mdnsName, host?.dnsName, saved?.lastName)
+    val name = listOfNotNull(saved?.customName, host?.mdnsName, host?.netbiosName, host?.dnsName, saved?.lastName, vendor)
         .joinToString(" ").lowercase()
     NAME_RULES.firstOrNull { (re, _) -> re.containsMatchIn(name) }?.let { return it.second }
 
@@ -55,6 +56,7 @@ fun classify(ip: String, host: Host?, saved: SavedDevice?, net: NetInfo?): Devic
         services.any { it == "Υπολογιστής" || it == "SSH" } -> DeviceKind.COMPUTER
         services.any { it == "Κοινόχρηστος φάκελος" } -> DeviceKind.STORAGE
         services.any { it == "Apple συσκευή" || it == "AirPlay" } -> DeviceKind.APPLE
+        host?.netbiosName != null -> DeviceKind.COMPUTER                 // απάντησε σε NetBIOS → Windows/Samba
         else -> DeviceKind.fromName(saved?.kind) ?: DeviceKind.UNKNOWN
     }
 }

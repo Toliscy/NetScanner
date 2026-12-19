@@ -40,6 +40,8 @@ data class Host(
     val mdnsName: String? = null,         // από mDNS (πιο φιλικό, π.χ. "Living Room TV")
     val latencyMs: Long? = null,          // null = βρέθηκε μόνο μέσω mDNS
     val services: List<String> = emptyList(),
+    val netbiosName: String? = null,      // όνομα υπολογιστή Windows
+    val mac: String? = null,              // αν βρέθηκε (NetBIOS, mDNS, router)
 )
 
 data class PortResult(val port: Int, val service: String)
@@ -133,7 +135,11 @@ object Scanner {
                     probe(addr, timeoutMs)?.let { ms ->
                         val name = runCatching { addr.canonicalHostName }.getOrNull()
                             ?.takeIf { it != addr.hostAddress }
-                        send(ScanEvent.Found(Host(ip = addr.hostAddress!!, dnsName = name, latencyMs = ms)))
+                        val nb = NetBios.query(addr)
+                        send(ScanEvent.Found(Host(
+                            ip = addr.hostAddress!!, dnsName = name, latencyMs = ms,
+                            netbiosName = nb?.name, mac = nb?.mac,
+                        )))
                     }
                     send(ScanEvent.Progress(done.incrementAndGet(), hosts.size))
                 }

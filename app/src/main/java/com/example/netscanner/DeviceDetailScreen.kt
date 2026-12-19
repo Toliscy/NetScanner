@@ -1,10 +1,13 @@
 package com.example.netscanner
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -68,7 +71,14 @@ fun DeviceDetailScreen(s: UiState, vm: ScanViewModel) {
 
     var name by rememberSaveable(ip) { mutableStateOf(saved?.customName ?: "") }
     var notes by rememberSaveable(ip) { mutableStateOf(saved?.notes ?: "") }
-    var mac by rememberSaveable(ip) { mutableStateOf(saved?.mac ?: "") }
+    var mac by rememberSaveable(ip) { mutableStateOf(saved?.mac ?: s.macOf(ip) ?: "") }
+    val detectedMac = s.macOf(ip)
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        if (result[Manifest.permission.ACCESS_FINE_LOCATION] == true) vm.loadRouterMac(userAsked = true)
+        else Toast.makeText(context, "Χρειάζεται «Ακριβής» τοποθεσία για τη MAC του router", Toast.LENGTH_LONG).show()
+    }
 
     Column(
         Modifier
@@ -101,6 +111,28 @@ fun DeviceDetailScreen(s: UiState, vm: ScanViewModel) {
         }
         host?.services?.takeIf { it.isNotEmpty() }?.let {
             Text("Υπηρεσίες: " + it.joinToString(", "), style = MaterialTheme.typography.bodySmall)
+        }
+        // ----- MAC -----
+        if (detectedMac != null) {
+            Text(
+                "MAC: $detectedMac" + (VendorDb.describe(detectedMac)?.let { " · $it" } ?: ""),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else if (kind == DeviceKind.ROUTER) {
+            OutlinedButton(onClick = {
+                if (hasLocationPermission(context)) vm.loadRouterMac(userAsked = true)
+                else permissionLauncher.launch(arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                ))
+            }) { Text("Εμφάνιση MAC (θέλει άδεια τοποθεσίας)") }
+        } else if (kind != DeviceKind.THIS) {
+            Text(
+                if (kind == DeviceKind.PHONE) "MAC: κρυφή (τα κινητά χρησιμοποιούν τυχαία MAC)"
+                else "MAC: δεν τη δημοσιεύει η συσκευή",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         saved?.let {
             Text("Πρώτη φορά: ${formatTime(it.firstSeen)}", style = MaterialTheme.typography.bodySmall,
@@ -184,7 +216,8 @@ fun DeviceDetailScreen(s: UiState, vm: ScanViewModel) {
         if (kind != DeviceKind.THIS && kind != DeviceKind.ROUTER) {
             Section("Wake‑on‑LAN") {
                 Text(
-                    "Ξυπνάει έναν υπολογιστή που είναι σε αναστολή. Πρέπει να το έχεις ενεργοποιήσει στον υπολογιστή και να γράψεις τη MAC του (τη βρίσκεις στις ρυθμίσεις δικτύου του ή στο router).",
+                    if (detectedMac != null) "Ξυπνάει έναν υπολογιστή που είναι σε αναστολή. Η MAC συμπληρώθηκε αυτόματα· πρέπει μόνο να έχεις ενεργό το Wake‑on‑LAN στον υπολογιστή."
+                    else "Ξυπνάει έναν υπολογιστή που είναι σε αναστολή. Πρέπει να το έχεις ενεργοποιήσει στον υπολογιστή και να γράψεις τη MAC του (τη βρίσκεις στις ρυθμίσεις δικτύου του ή στο router).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

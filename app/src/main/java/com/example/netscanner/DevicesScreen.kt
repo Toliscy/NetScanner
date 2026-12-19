@@ -92,6 +92,7 @@ fun DevicesScreen(s: UiState, vm: ScanViewModel) {
                 title = s.nameOf(host.ip),
                 lines = listOfNotNull(
                     listOf(host.ip, kind.label).joinToString(" · "),
+                    s.vendorOf(host.ip),
                     host.services.takeIf { it.isNotEmpty() }?.joinToString(" · "),
                     s.saved[host.ip]?.notes,
                 ),

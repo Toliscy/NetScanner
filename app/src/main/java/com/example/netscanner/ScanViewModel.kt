@@ -5,6 +5,7 @@ import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,6 +41,7 @@ data class UiState(
     val pinging: Boolean = false,
     val pingResults: List<Long?> = emptyList(),
     // Εργαλεία
+    val routerMac: String? = null,
     val publicIp: String? = null,
     val publicIpLoading: Boolean = false,
     val speed: SpeedState = SpeedState(),
@@ -53,10 +55,17 @@ fun UiState.hostOf(ip: String): Host? = hosts.firstOrNull { it.ip == ip }
 fun UiState.nameOf(ip: String): String {
     val s = saved[ip]
     val h = hostOf(ip)
-    return s?.customName ?: h?.mdnsName ?: h?.dnsName ?: s?.lastName ?: ip
+    return s?.customName ?: h?.mdnsName ?: h?.netbiosName ?: h?.dnsName ?: s?.lastName ?: ip
 }
 
-fun UiState.kindOf(ip: String): DeviceKind = classify(ip, hostOf(ip), saved[ip], net)
+/** Η MAC της συσκευής, αν τη βρήκαμε (ή την έγραψε ο χρήστης για Wake‑on‑LAN). */
+fun UiState.macOf(ip: String): String? =
+    hostOf(ip)?.mac ?: routerMac?.takeIf { ip == net?.gateway } ?: saved[ip]?.mac
+
+fun UiState.vendorOf(ip: String): String? = macOf(ip)?.let { VendorDb.describe(it) }
+
+fun UiState.kindOf(ip: String): DeviceKind =
+    classify(ip, hostOf(ip), saved[ip], net, macOf(ip)?.let { VendorDb.vendorOf(it) })
 
 /** Καινούρια = δεν την είχαμε δει ποτέ σε αυτό το δίκτυο (από τη 2η σάρωση και μετά). */
 fun UiState.isNew(ip: String): Boolean =
@@ -74,9 +83,25 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
     private var pingJob: Job? = null
     private var speedJob: Job? = null
 
+    init {
+        viewModelScope.launch(Dispatchers.IO) { VendorDb.load(app) }
+    }
+
     private fun initialState(): UiState {
         val net = Scanner.currentNetwork(getApplication())
-        return UiState(net = net, saved = net?.let { store.load(it.id) }.orEmpty())
+        return UiState(
+            net = net,
+            saved = net?.let { store.load(it.id) }.orEmpty(),
+            routerMac = readRouterMac(getApplication()),
+        )
+    }
+
+    /** Διαβάζει τη MAC του router (αν έχει δοθεί άδεια τοποθεσίας). */
+    fun loadRouterMac(userAsked: Boolean = false) {
+        val mac = readRouterMac(getApplication())
+        _state.update { it.copy(routerMac = mac ?: it.routerMac) }
+        if (mac != null) _state.value.net?.gateway?.let { gw -> editSaved(gw) { it.copy(mac = it.mac ?: mac) } }
+        if (userAsked && mac == null) toast("Άνοιξε την Τοποθεσία στο κινητό και ξαναδοκίμασε")
     }
 
     /** Ξαναδιαβάζει το δίκτυο (π.χ. αν άλλαξες Wi‑Fi). */
@@ -104,6 +129,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 net = net, scanning = true, progress = 0f, error = null,
                 hosts = listOf(self), saved = saved, knownBefore = saved.keys,
+                routerMac = readRouterMac(getApplication()) ?: it.routerMac,
             )
         }
 
@@ -116,6 +142,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
                         base.copy(
                             mdnsName = base.mdnsName ?: svc.name,
                             services = (base.services + svc.label).distinct(),
+                            mac = base.mac ?: svc.mac,
                         )
                     }
                 }
@@ -124,8 +151,12 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
             Scanner.scan(net).collect { event ->
                 when (event) {
                     is ScanEvent.Found -> upsertHost(event.host.ip) { old ->
-                        old?.copy(dnsName = event.host.dnsName, latencyMs = event.host.latencyMs)
-                            ?: event.host
+                        old?.copy(
+                            dnsName = event.host.dnsName,
+                            latencyMs = event.host.latencyMs,
+                            netbiosName = event.host.netbiosName ?: old.netbiosName,
+                            mac = old.mac ?: event.host.mac,
+                        ) ?: event.host
                     }
                     is ScanEvent.Progress -> _state.update {
                         it.copy(progress = event.done / event.total.toFloat())
@@ -165,10 +196,12 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
         val saved = s.saved.toMutableMap()
         s.hosts.forEach { h ->
             val old = saved[h.ip] ?: SavedDevice(ip = h.ip, firstSeen = now, lastSeen = now)
+            val mac = h.mac ?: s.routerMac?.takeIf { h.ip == net.gateway }
             saved[h.ip] = old.copy(
                 lastSeen = now,
-                lastName = h.mdnsName ?: h.dnsName ?: old.lastName,
-                kind = classify(h.ip, h, old, net).name,
+                lastName = h.mdnsName ?: h.netbiosName ?: h.dnsName ?: old.lastName,
+                kind = classify(h.ip, h, old, net, mac?.let { VendorDb.vendorOf(it) }).name,
+                mac = old.mac ?: mac,
             )
         }
         store.save(net.id, saved)

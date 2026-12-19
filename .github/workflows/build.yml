@@ -37,6 +37,19 @@ jobs:
           echo "KEY_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
           echo "KEY_ALIAS=netscanner" >> "$GITHUB_ENV"
 
+      # Λίστα κατασκευαστών καρτών δικτύου (για να δείχνει π.χ. "Samsung" από τη MAC).
+      # Αν αποτύχει, η εφαρμογή απλώς δεν δείχνει κατασκευαστή.
+      - name: Download MAC vendor list
+        continue-on-error: true
+        run: |
+          mkdir -p app/src/main/assets
+          if curl -fsSL --retry 3 -A "Mozilla/5.0" https://www.wireshark.org/download/automated/data/manuf -o "$RUNNER_TEMP/vendors"; then
+            python3 .github/scripts/make_oui.py "$RUNNER_TEMP/vendors" app/src/main/assets/oui.txt
+          else
+            curl -fsSL --retry 3 -A "Mozilla/5.0" https://standards-oui.ieee.org/oui/oui.csv -o "$RUNNER_TEMP/vendors"
+            python3 .github/scripts/make_oui.py "$RUNNER_TEMP/vendors" app/src/main/assets/oui.txt
+          fi
+
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
 
