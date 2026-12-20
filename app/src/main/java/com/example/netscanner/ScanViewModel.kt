@@ -1,6 +1,9 @@
 package com.example.netscanner
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -87,7 +90,6 @@ fun UiState.isNew(ip: String): Boolean =
 class ScanViewModel(app: Application) : AndroidViewModel(app) {
 
     private val store = DeviceStore(app)
-    private val presenceStore = PresenceStore(app)
     private val settings = AppSettings(app)
 
     private val _state = MutableStateFlow(initialState())
@@ -99,16 +101,56 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
     private var speedJob: Job? = null
     private var traceJob: Job? = null
 
+    /** Παρακολουθεί αλλαγές δικτύου (π.χ. άλλαξες Wi‑Fi από τις γρήγορες ρυθμίσεις). */
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = onNetworkEvent()
+        override fun onLost(network: Network) = onNetworkEvent()
+        override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) = onNetworkEvent()
+    }
+
     init {
         viewModelScope.launch(Dispatchers.IO) { VendorDb.load(app) }
+        runCatching {
+            app.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(networkCallback)
+        }
+    }
+
+    override fun onCleared() {
+        runCatching {
+            getApplication<Application>().getSystemService(ConnectivityManager::class.java)
+                ?.unregisterNetworkCallback(networkCallback)
+        }
+    }
+
+    private fun onNetworkEvent() {
+        viewModelScope.launch(Dispatchers.Main) {
+            val net = Scanner.currentNetwork(getApplication())
+            if (net?.id != _state.value.net?.id) switchNetwork(net)
+        }
+    }
+
+    /** Άλλαξε δίκτυο: σταματά ό,τι τρέχει και δείχνει μόνο τα δεδομένα του νέου δικτύου. */
+    private fun switchNetwork(net: NetInfo?) {
+        scanJob?.cancel(); portJob?.cancel(); pingJob?.cancel()
+        _state.update {
+            it.copy(
+                net = net,
+                saved = net?.let { n -> ScanEngine.loadDevices(getApplication(), n) }.orEmpty(),
+                presence = net?.let { n -> ScanEngine.loadPresence(getApplication(), n) } ?: Presence(),
+                routerMac = readRouterMac(getApplication()),
+                hosts = emptyList(), hasScanned = false, knownBefore = emptySet(),
+                scanning = false, progress = 0f, error = null,
+                selectedIp = null, ports = null, portScanning = false, pingResults = emptyList(), pinging = false,
+            )
+        }
     }
 
     private fun initialState(): UiState {
         val net = Scanner.currentNetwork(getApplication())
         return UiState(
             net = net,
-            saved = net?.let { store.load(it.id) }.orEmpty(),
-            presence = net?.let { presenceStore.load(it.id) } ?: Presence(),
+            saved = net?.let { ScanEngine.loadDevices(getApplication(), it) }.orEmpty(),
+            presence = net?.let { ScanEngine.loadPresence(getApplication(), it) } ?: Presence(),
             routerMac = readRouterMac(getApplication()),
             bgScan = settings.backgroundScan,
             bgInterval = settings.intervalMin,
@@ -121,18 +163,15 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
      * αφού έχει γίνει σάρωση στο παρασκήνιο.
      */
     fun reloadFromDisk() {
-        if (_state.value.scanning) return
         val net = Scanner.currentNetwork(getApplication())
+        if (net?.id != _state.value.net?.id) return switchNetwork(net)
+        if (_state.value.scanning || net == null) return
         _state.update {
-            val sameNet = net?.id == it.net?.id
             it.copy(
                 net = net,
-                saved = net?.let { n -> store.load(n.id) }.orEmpty(),
-                presence = net?.let { n -> presenceStore.load(n.id) } ?: Presence(),
-                routerMac = readRouterMac(getApplication()) ?: it.routerMac.takeIf { sameNet },
-                hosts = if (sameNet) it.hosts else emptyList(),
-                hasScanned = sameNet && it.hasScanned,
-                knownBefore = if (sameNet) it.knownBefore else emptySet(),
+                saved = ScanEngine.loadDevices(getApplication(), net),
+                presence = ScanEngine.loadPresence(getApplication(), net),
+                routerMac = readRouterMac(getApplication()) ?: it.routerMac,
             )
         }
     }
@@ -154,7 +193,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         scanJob?.cancel()
-        val saved = store.load(net.id)
+        val saved = ScanEngine.loadDevices(getApplication(), net)
         val self = ScanEngine.selfHost(net)
         _state.update {
             it.copy(
@@ -199,6 +238,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun upsertHost(ip: String, transform: (Host?) -> Host) {
         _state.update { s ->
+            if (s.net?.contains(ip) == false) return@update s       // άσχετη IP (άλλο δίκτυο/VPN)
             val old = s.hostOf(ip)
             val updated = transform(old)
             s.copy(hosts = (s.hosts.filterNot { it.ip == ip } + updated).sortedBy { ipSortKey(it.ip) })
@@ -209,6 +249,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
     private fun rememberHosts() {
         val s = _state.value
         val net = s.net ?: return
+        if (!ScanEngine.stillOn(getApplication(), net)) return       // άλλαξε δίκτυο στη μέση
         val result = ScanEngine.record(getApplication(), net, s.hosts, s.routerMac)
         _state.update { it.copy(saved = result.saved, presence = result.presence) }
         viewModelScope.launch { runCatching { NetWidget().updateAll(getApplication()) } }

@@ -12,6 +12,21 @@ object ScanEngine {
 
     fun selfHost(net: NetInfo) = Host(ip = net.ip, dnsName = Build.MODEL, latencyMs = 0)
 
+    /** Το ιστορικό του δικτύου, χωρίς συσκευές που δεν ανήκουν σε αυτό (καθαρίζει παλιά μπερδέματα). */
+    fun loadDevices(context: Context, net: NetInfo): Map<String, SavedDevice> =
+        DeviceStore(context).load(net.id).filterKeys { net.contains(it) }
+
+    fun loadPresence(context: Context, net: NetInfo): Presence {
+        val p = PresenceStore(context).load(net.id)
+        return p.copy(
+            lastIps = p.lastIps.filter { net.contains(it) }.toSet(),
+            intervals = p.intervals.filterKeys { net.contains(it) },
+        )
+    }
+
+    /** Είμαστε ακόμα στο ίδιο δίκτυο; (για να μη γραφτούν αποτελέσματα στο λάθος ιστορικό) */
+    fun stillOn(context: Context, net: NetInfo): Boolean = Scanner.currentNetwork(context)?.id == net.id
+
     /** Ενώνει μια απάντηση mDNS με ό,τι ξέρουμε ήδη για τη συσκευή. */
     fun mergeMdns(old: Host?, svc: MdnsService): Host {
         val base = old ?: Host(ip = svc.ip)
@@ -45,7 +60,7 @@ object ScanEngine {
         }
         delay(2_000)
         mdns.cancel()
-        hosts.values.sortedBy { ipSortKey(it.ip) }
+        hosts.values.filter { net.contains(it.ip) }.sortedBy { ipSortKey(it.ip) }
     }
 
     /** Όνομα για ειδοποιήσεις, όταν δεν υπάρχει ακόμα δικό σου όνομα. */
@@ -74,9 +89,9 @@ object ScanEngine {
     fun record(context: Context, net: NetInfo, hosts: List<Host>, routerMac: String?): RecordResult {
         val store = DeviceStore(context)
         val now = System.currentTimeMillis()
-        val before = store.load(net.id)
+        val before = loadDevices(context, net)
         val saved = before.toMutableMap()
-        hosts.forEach { h ->
+        hosts.filter { net.contains(it.ip) }.forEach { h ->
             val old = saved[h.ip] ?: SavedDevice(ip = h.ip, firstSeen = now, lastSeen = now)
             val mac = h.mac ?: routerMac?.takeIf { h.ip == net.gateway }
             saved[h.ip] = old.copy(
@@ -88,11 +103,11 @@ object ScanEngine {
         }
         store.save(net.id, saved)
 
-        val online = hosts.map { it.ip }.toSet() - net.ip
+        val online = hosts.map { it.ip }.filter { net.contains(it) }.toSet() - net.ip
         val presence = PresenceStore(context).record(net.id, online, now, AppSettings(context).presenceGapMs)
 
         val newHosts = if (before.isEmpty()) emptyList()
-        else hosts.filter { it.ip !in before && it.ip != net.ip }
+        else hosts.filter { it.ip !in before && it.ip != net.ip && net.contains(it.ip) }
         WidgetState.save(context, WidgetSummary(time = now, count = hosts.size, newCount = newHosts.size))
 
         return RecordResult(saved, presence, newHosts, before.isNotEmpty())

@@ -30,6 +30,14 @@ data class NetInfo(
     val gateway: String?,                 // IP του router
 ) {
     val ip: String get() = address.hostAddress!!
+
+    /** Ανήκει αυτή η IP σε αυτό το δίκτυο; (π.χ. 192.168.0.5 δεν ανήκει στο 192.168.2.0/24) */
+    fun contains(ip: String): Boolean {
+        val parts = ip.split('.').mapNotNull { it.toIntOrNull() }
+        if (parts.size != 4) return false
+        val value = parts.fold(0) { acc, p -> (acc shl 8) or (p and 0xFF) }
+        return (value and netMask(prefix)) == networkBase(this, prefix)
+    }
     /** Σταθερό αναγνωριστικό του δικτύου, για να κρατάμε χωριστό ιστορικό ανά δίκτυο. */
     val id: String get() = "${intToIp(networkBase(this, prefix))}/$prefix@${gateway ?: "-"}"
 }
@@ -177,10 +185,9 @@ private fun ipToInt(addr: InetAddress): Int = ByteBuffer.wrap(addr.address).int
 private fun intToIp(value: Int): String =
     InetAddress.getByAddress(ByteBuffer.allocate(4).putInt(value).array()).hostAddress!!
 
-private fun networkBase(net: NetInfo, prefix: Int): Int {
-    val mask = if (prefix <= 0) 0 else (-1 shl (32 - prefix.coerceAtMost(32)))
-    return ipToInt(net.address) and mask
-}
+private fun netMask(prefix: Int): Int = if (prefix <= 0) 0 else (-1 shl (32 - prefix.coerceAtMost(32)))
+
+private fun networkBase(net: NetInfo, prefix: Int): Int = ipToInt(net.address) and netMask(prefix)
 
 /** Για ταξινόμηση IP αριθμητικά (192.168.1.2 πριν το 192.168.1.10). */
 fun ipSortKey(ip: String): Long = ip.split('.').fold(0L) { acc, part -> acc * 256 + (part.toLongOrNull() ?: 0) }

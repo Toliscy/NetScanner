@@ -79,6 +79,11 @@ class ScanWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         }
         VendorDb.load(ctx)
         val hosts = ScanEngine.fullScan(ctx, net)
+        if (!ScanEngine.stillOn(ctx, net)) {           // άλλαξε δίκτυο στη μέση: δεν κρατάμε τίποτα
+            WidgetState.setScanning(ctx, false)
+            NetWidget().updateAll(ctx)
+            return Result.success()
+        }
         val result = ScanEngine.record(ctx, net, hosts, readRouterMac(ctx))
         if (AppSettings(ctx).notifyNew && result.newHosts.isNotEmpty()) {
             Notifier.notifyNewDevices(ctx, result.newHosts.map { ScanEngine.label(it) })
