@@ -17,6 +17,8 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.ConnectException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -131,9 +133,31 @@ object Scanner {
         return null
     }
 
+    /**
+     * "Ζέσταμα" πριν τη σάρωση: στέλνει ένα μικρό πακέτο UDP σε κάθε διεύθυνση, δύο φορές.
+     * Έτσι το κινητό μαθαίνει (μέσω ARP) πού βρίσκεται κάθε συσκευή και οι συσκευές σε
+     * εξοικονόμηση ενέργειας "ξυπνούν". Χωρίς αυτό, η πρώτη σάρωση έχανε συσκευές.
+     */
+    private suspend fun warmUp(hosts: List<InetAddress>) = withContext(Dispatchers.IO) {
+        val payload = byteArrayOf(0)
+        runCatching {
+            DatagramSocket().use { socket ->
+                repeat(2) { round ->
+                    hosts.forEach { addr ->
+                        runCatching { socket.send(DatagramPacket(payload, payload.size, addr, 9)) }
+                    }
+                    if (round == 0) delay(400)
+                }
+            }
+        }
+        delay(1_200)                                    // χρόνος για τις απαντήσεις ARP
+    }
+
     /** Σαρώνει όλο το subnet παράλληλα και στέλνει αποτελέσματα όπως βρίσκονται. */
-    fun scan(net: NetInfo, parallelism: Int = 64, timeoutMs: Int = 250): Flow<ScanEvent> = channelFlow {
+    fun scan(net: NetInfo, parallelism: Int = 96, timeoutMs: Int = 400): Flow<ScanEvent> = channelFlow {
         val hosts = hostsOf(net)
+        send(ScanEvent.Progress(0, hosts.size))
+        warmUp(hosts)
         val semaphore = Semaphore(parallelism)
         val done = AtomicInteger()
         // Το channelFlow ολοκληρώνεται αυτόματα όταν τελειώσουν όλα τα launch.
