@@ -23,12 +23,12 @@ object NetTools {
     private const val UP_URL = "https://speed.cloudflare.com/__up"
 
     // Ρυθμίσεις του τεστ ταχύτητας
-    private const val STREAMS = 4                         // παράλληλες συνδέσεις, όπως τα κανονικά speed tests
+    private const val STREAMS = 8                         // παράλληλες συνδέσεις· περισσότερες βοηθούν όταν ο server είναι μακριά
     private const val TEST_NS = 10_000_000_000L           // διάρκεια κάθε μέτρησης: 10 δευτ.
     private const val WARMUP_NS = 2_500_000_000L          // τα πρώτα 2,5 δευτ. δεν μετράνε (η σύνδεση "ανεβάζει στροφές")
     private const val SAMPLE_MS = 250L
     private const val DOWN_REQUEST_BYTES = 25_000_000L
-    private const val UP_REQUEST_BYTES = 4_000_000L
+    private const val UP_REQUEST_BYTES = 10_000_000L     // μεγαλύτερα αιτήματα = λιγότερες παύσεις ανάμεσά τους
 
     private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
 
@@ -55,6 +55,31 @@ object NetTools {
     }
 
     /** Καθυστέρηση (ms) προς τον server του τεστ: η διάμεσος από 10 δοκιμές. */
+    /** Κωδικοί αεροδρομίων (έτσι ονομάζει η Cloudflare τα κέντρα της) → πόλη. */
+    private val COLO_CITIES = mapOf(
+        "LCA" to "Λάρνακα", "ATH" to "Αθήνα", "SKG" to "Θεσσαλονίκη", "IST" to "Κωνσταντινούπολη",
+        "SOF" to "Σόφια", "OTP" to "Βουκουρέστι", "BUD" to "Βουδαπέστη", "VIE" to "Βιέννη",
+        "FRA" to "Φρανκφούρτη", "MUC" to "Μόναχο", "MXP" to "Μιλάνο", "FCO" to "Ρώμη",
+        "MRS" to "Μασσαλία", "CDG" to "Παρίσι", "AMS" to "Άμστερνταμ", "LHR" to "Λονδίνο",
+        "MAD" to "Μαδρίτη", "TLV" to "Τελ Αβίβ", "AMM" to "Αμμάν", "BEY" to "Βηρυτός",
+        "CAI" to "Κάιρο", "DXB" to "Ντουμπάι", "WAW" to "Βαρσοβία", "PRG" to "Πράγα",
+    )
+
+    /** Σε ποιο κέντρο της Cloudflare γίνεται το τεστ, π.χ. "Cloudflare · Αθήνα (ATH)". */
+    suspend fun serverName(): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val conn = open("https://speed.cloudflare.com/meta")
+            val json = try {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                conn.disconnect()
+            }
+            val colo = org.json.JSONObject(json).optString("colo").takeIf { it.isNotBlank() } ?: return@runCatching null
+            val city = COLO_CITIES[colo.uppercase()]
+            "Cloudflare · " + (city?.let { "$it ($colo)" } ?: colo)
+        }.getOrNull()
+    }
+
     suspend fun latency(): Long = withContext(Dispatchers.IO) {
         val times = (1..11).map {
             ensureActive()

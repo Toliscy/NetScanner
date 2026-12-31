@@ -110,6 +110,7 @@ fun ToolsScreen(s: UiState, vm: ScanViewModel) {
         // ----- Τεστ ταχύτητας -----
         Section("Τεστ ταχύτητας") {
             val sp = s.speed
+            sp.server?.let { InfoRow("Server", it) }
             InfoRow("Ping", sp.pingMs?.let { "$it ms" } ?: "—")
             InfoRow("Λήψη", sp.downMbps?.mbps() ?: if (sp.phase == "Λήψη") sp.liveMbps?.mbps() ?: "…" else "—")
             InfoRow("Αποστολή", sp.upMbps?.mbps() ?: if (sp.phase == "Αποστολή") sp.liveMbps?.mbps() ?: "…" else "—")
@@ -122,8 +123,9 @@ fun ToolsScreen(s: UiState, vm: ScanViewModel) {
                 Text(if (sp.running) "Διακοπή" else "Έναρξη τεστ")
             }
             Text(
-                "Μετράει με 4 παράλληλες συνδέσεις στους servers της Cloudflare, 10 δευτ. για λήψη και 10 για αποστολή. " +
-                    "Μικρές διαφορές από τεστ σε τεστ είναι φυσιολογικές (Wi‑Fi, άλλες συσκευές). " +
+                "Μετράει με 8 παράλληλες συνδέσεις προς την Cloudflare, 10 δευτ. για λήψη και 10 για αποστολή. " +
+                    "Αν ο server είναι στο εξωτερικό, δείχνει την ταχύτητα προς το ίντερνετ έξω από την Κύπρο· " +
+                    "τεστ με server στην Κύπρο (π.χ. Speedtest προς Λευκωσία) βγάζουν συνήθως περισσότερα. " +
                     "Σε γρήγορη σύνδεση μπορεί να χρησιμοποιήσει πάνω από 100 MB.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -25,6 +25,7 @@ data class SpeedState(
     val upMbps: Double? = null,
     val liveMbps: Double? = null,
     val error: String? = null,
+    val server: String? = null,
 )
 
 data class UiState(
@@ -392,6 +393,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
         fun speed(f: (SpeedState) -> SpeedState) = _state.update { it.copy(speed = f(it.speed)) }
 
         speedJob = viewModelScope.launch {
+            launch { NetTools.serverName()?.let { name -> speed { it.copy(server = name) } } }
             try {
                 val ping = NetTools.latency()
                 speed { it.copy(pingMs = ping, phase = "Λήψη") }

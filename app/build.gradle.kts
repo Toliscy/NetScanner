@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.netscanner"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.5.2"
+        versionCode = 9
+        versionName = "1.5.3"
     }
 
     // Σταθερό κλειδί υπογραφής από το GitHub (secret), ώστε κάθε νέο APK να
