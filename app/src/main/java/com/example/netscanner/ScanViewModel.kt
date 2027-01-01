@@ -17,15 +17,17 @@ import kotlinx.coroutines.launch
 import androidx.glance.appwidget.updateAll
 import kotlinx.coroutines.flow.catch
 
-data class SpeedState(
+data class PortScanState(
     val running: Boolean = false,
-    val phase: String? = null,
-    val pingMs: Long? = null,
-    val downMbps: Double? = null,
-    val upMbps: Double? = null,
-    val liveMbps: Double? = null,
+    val host: String = "",
+    val ip: String? = null,
+    val isPublic: Boolean = false,
+    val total: Int = 0,
+    val done: Int = 0,
+    val open: List<Int> = emptyList(),
+    val closed: Int = 0,
+    val filtered: Int = 0,
     val error: String? = null,
-    val server: String? = null,
 )
 
 data class UiState(
@@ -49,7 +51,7 @@ data class UiState(
     val routerMac: String? = null,
     val publicIp: String? = null,
     val publicIpLoading: Boolean = false,
-    val speed: SpeedState = SpeedState(),
+    val portScan: PortScanState = PortScanState(),
     val dnsLoading: Boolean = false,
     val dnsResult: DnsResult? = null,
     val dnsError: String? = null,
@@ -99,7 +101,7 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
     private var scanJob: Job? = null
     private var portJob: Job? = null
     private var pingJob: Job? = null
-    private var speedJob: Job? = null
+    private var portScanJob: Job? = null
     private var traceJob: Job? = null
 
     /** Παρακολουθεί αλλαγές δικτύου (π.χ. άλλαξες Wi‑Fi από τις γρήγορες ρυθμίσεις). */
@@ -387,34 +389,39 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun startSpeedTest() {
-        speedJob?.cancel()
-        _state.update { it.copy(speed = SpeedState(running = true, phase = "Ping")) }
-        fun speed(f: (SpeedState) -> SpeedState) = _state.update { it.copy(speed = f(it.speed)) }
+    fun startPortScan(host: String, spec: String) {
+        val target = host.trim()
+        if (target.isEmpty()) return toast("Γράψε μια διεύθυνση")
+        val ports = PortScanner.parse(spec)
+            ?: return toast("Μη έγκυρες θύρες (π.χ. 80, 443, 8000-8100 · έως ${PortScanner.MAX_PORTS})")
+        portScanJob?.cancel()
+        _state.update { it.copy(portScan = PortScanState(running = true, host = target, total = ports.size)) }
+        fun ps(f: (PortScanState) -> PortScanState) = _state.update { it.copy(portScan = f(it.portScan)) }
 
-        speedJob = viewModelScope.launch {
-            launch { NetTools.serverName()?.let { name -> speed { it.copy(server = name) } } }
-            try {
-                val ping = NetTools.latency()
-                speed { it.copy(pingMs = ping, phase = "Λήψη") }
-                val down = NetTools.download { live -> speed { it.copy(liveMbps = live) } }
-                speed { it.copy(downMbps = down, liveMbps = null, phase = "Αποστολή") }
-                val up = NetTools.upload { live -> speed { it.copy(liveMbps = live) } }
-                speed { it.copy(upMbps = up, liveMbps = null, phase = null, running = false) }
-                if (_state.value.speed.server == null) {    // αν δεν βρέθηκε στην αρχή, μία ακόμα προσπάθεια
-                    NetTools.serverName()?.let { name -> speed { it.copy(server = name) } }
-                }
-            } catch (e: CancellationException) {
-                throw e
+        portScanJob = viewModelScope.launch {
+            val addr = try {
+                PortScanner.resolve(target)
             } catch (e: Exception) {
-                speed { it.copy(running = false, phase = null, liveMbps = null, error = "Αποτυχία: ${e.message ?: "χωρίς σύνδεση"}") }
+                ps { it.copy(running = false, error = "Δεν βρέθηκε η διεύθυνση «$target»") }
+                return@launch
             }
+            ps { it.copy(ip = addr.hostAddress, isPublic = !PortScanner.isPrivate(addr)) }
+            PortScanner.scan(addr, ports).collect { (port, status) ->
+                ps {
+                    when (status) {
+                        PortStatus.OPEN -> it.copy(done = it.done + 1, open = (it.open + port).sorted())
+                        PortStatus.CLOSED -> it.copy(done = it.done + 1, closed = it.closed + 1)
+                        PortStatus.FILTERED -> it.copy(done = it.done + 1, filtered = it.filtered + 1)
+                    }
+                }
+            }
+            ps { it.copy(running = false) }
         }
     }
 
-    fun stopSpeedTest() {
-        speedJob?.cancel()
-        _state.update { it.copy(speed = it.speed.copy(running = false, phase = null, liveMbps = null)) }
+    fun stopPortScan() {
+        portScanJob?.cancel()
+        _state.update { it.copy(portScan = it.portScan.copy(running = false)) }
     }
 
     // ---------------- Μηνύματα ----------------

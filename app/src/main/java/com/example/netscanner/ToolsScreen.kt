@@ -1,6 +1,8 @@
 package com.example.netscanner
 
 import android.Manifest
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,6 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -38,9 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import java.util.Locale
 
-private fun Double.mbps() = String.format(Locale.US, "%.1f Mbps", this)
 
 @Composable
 fun ToolsScreen(s: UiState, vm: ScanViewModel) {
@@ -107,29 +108,9 @@ fun ToolsScreen(s: UiState, vm: ScanViewModel) {
             }
         }
 
-        // ----- Τεστ ταχύτητας -----
-        Section("Τεστ ταχύτητας") {
-            val sp = s.speed
-            sp.server?.let { InfoRow("Server", it) }
-            InfoRow("Ping", sp.pingMs?.let { "$it ms" } ?: "—")
-            InfoRow("Λήψη", sp.downMbps?.mbps() ?: if (sp.phase == "Λήψη") sp.liveMbps?.mbps() ?: "…" else "—")
-            InfoRow("Αποστολή", sp.upMbps?.mbps() ?: if (sp.phase == "Αποστολή") sp.liveMbps?.mbps() ?: "…" else "—")
-            if (sp.running) {
-                Text("Μέτρηση: ${sp.phase}…", style = MaterialTheme.typography.bodySmall)
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
-            sp.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            Button(onClick = { if (sp.running) vm.stopSpeedTest() else vm.startSpeedTest() }) {
-                Text(if (sp.running) "Διακοπή" else "Έναρξη τεστ")
-            }
-            Text(
-                "Μετράει με 4 παράλληλες συνδέσεις προς την Cloudflare, 10 δευτ. για λήψη και 10 για αποστολή. " +
-                    "Αν ο server είναι στο εξωτερικό, δείχνει την ταχύτητα προς το ίντερνετ έξω από την Κύπρο· " +
-                    "τεστ με server στην Κύπρο (π.χ. Speedtest προς Λευκωσία) βγάζουν συνήθως περισσότερα. " +
-                    "Σε γρήγορη σύνδεση μπορεί να χρησιμοποιήσει πάνω από 100 MB.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        // ----- Σαρωτής θυρών -----
+        Section("Σαρωτής θυρών") {
+            PortScanSection(s, vm)
         }
 
         // ----- DNS -----
@@ -180,6 +161,100 @@ fun ToolsScreen(s: UiState, vm: ScanViewModel) {
             )
         }
     }
+}
+
+private val PORT_PRESETS = listOf(
+    "Συνηθισμένες" to PortScanner.COMMON.joinToString(","),
+    "1–1024" to "1-1024",
+    "Δικές μου" to "",
+)
+
+@Composable
+private fun PortScanSection(s: UiState, vm: ScanViewModel) {
+    val context = LocalContext.current
+    val ps = s.portScan
+    var host by rememberSaveable { mutableStateOf(s.net?.gateway ?: "") }
+    var preset by rememberSaveable { mutableStateOf(0) }
+    var custom by rememberSaveable { mutableStateOf("80, 443, 8080, 8123") }
+    val spec = if (preset == 2) custom else PORT_PRESETS[preset].second
+    val start = { vm.startPortScan(host, spec) }
+
+    OutlinedTextField(
+        value = host, onValueChange = { host = it },
+        label = { Text("Διεύθυνση") },
+        placeholder = { Text("π.χ. 192.168.1.10 ή toliscy.duckdns.org") },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+        keyboardActions = KeyboardActions(onGo = { start() }),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        PORT_PRESETS.forEachIndexed { i, (label, _) ->
+            FilterChip(selected = preset == i, onClick = { preset = i }, label = { Text(label) })
+        }
+    }
+    if (preset == 2) {
+        OutlinedTextField(
+            value = custom, onValueChange = { custom = it },
+            label = { Text("Θύρες") },
+            placeholder = { Text("80, 443, 8000-8100") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+            keyboardActions = KeyboardActions(onGo = { start() }),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+    Button(onClick = { if (ps.running) vm.stopPortScan() else start() }) {
+        Text(if (ps.running) "Διακοπή" else "Έναρξη")
+    }
+
+    ps.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    if (ps.total > 0 && ps.error == null) {
+        ps.ip?.takeIf { it != ps.host }?.let { InfoRow("IP", it) }
+        if (ps.running) {
+            LinearProgressIndicator(
+                progress = { if (ps.total == 0) 0f else ps.done / ps.total.toFloat() },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text("${ps.done} / ${ps.total} θύρες", style = MaterialTheme.typography.bodySmall)
+        }
+        if (ps.open.isEmpty()) {
+            if (!ps.running) Text("Καμία ανοιχτή θύρα από αυτές που ελέγχθηκαν.")
+        } else {
+            Text("Ανοιχτές θύρες:", fontWeight = FontWeight.Medium)
+            ps.open.forEach { port ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("$port", fontFamily = FontFamily.Monospace, modifier = Modifier.width(64.dp))
+                    Text(PortScanner.serviceName(port), modifier = Modifier.weight(1f))
+                    PortScanner.webUrl(ps.host, port)?.let { url ->
+                        TextButton(onClick = {
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                        }) { Text("Άνοιγμα") }
+                    }
+                }
+            }
+        }
+        if (!ps.running) {
+            Text(
+                "Ανοιχτές ${ps.open.size} · Κλειστές ${ps.closed} · Χωρίς απάντηση ${ps.filtered}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (ps.isPublic && s.net != null) {
+            Text(
+                "ℹ️ Είσαι σε Wi‑Fi. Για να δεις τι φαίνεται απ' έξω (π.χ. αν δουλεύει το port forwarding), " +
+                    "κλείσε το Wi‑Fi και τρέξε τον έλεγχο με δεδομένα κινητής.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+    Text(
+        "«Κλειστή» = η συσκευή απάντησε ότι δεν ακούει εκεί. «Χωρίς απάντηση» = συνήθως τείχος προστασίας. " +
+            "Έλεγχε μόνο δικές σου συσκευές ή servers που έχεις άδεια να ελέγξεις.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable
