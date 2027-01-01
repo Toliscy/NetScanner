@@ -15,6 +15,10 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/** Ο server απάντησε με κωδικό σφάλματος (π.χ. 429 = πάρα πολλά αιτήματα). */
+class HttpStatusException(val code: Int) : IOException("HTTP $code")
 
 /** Εργαλεία που χρειάζονται ίντερνετ ή ειδικά πακέτα: δημόσια IP, τεστ ταχύτητας, Wake‑on‑LAN. */
 object NetTools {
@@ -23,7 +27,7 @@ object NetTools {
     private const val UP_URL = "https://speed.cloudflare.com/__up"
 
     // Ρυθμίσεις του τεστ ταχύτητας
-    private const val STREAMS = 8                         // παράλληλες συνδέσεις· περισσότερες βοηθούν όταν ο server είναι μακριά
+    private const val STREAMS = 4                         // παράλληλες συνδέσεις· με 8 η Cloudflare απέρριπτε τα αιτήματα
     private const val TEST_NS = 10_000_000_000L           // διάρκεια κάθε μέτρησης: 10 δευτ.
     private const val WARMUP_NS = 2_500_000_000L          // τα πρώτα 2,5 δευτ. δεν μετράνε (η σύνδεση "ανεβάζει στροφές")
     private const val SAMPLE_MS = 250L
@@ -103,13 +107,28 @@ object NetTools {
         val start = System.nanoTime()
         val deadline = start + TEST_NS
 
-        val jobs = List(STREAMS) {
+        val lastError = AtomicReference<IOException?>(null)
+
+        val jobs = List(STREAMS) { i ->
             launch(Dispatchers.IO) {
+                delay(i * 150L)                       // όχι όλες μαζί, για να μην τις "κόψει" ο server
                 val scope: CoroutineScope = this
-                try {
-                    worker({ System.nanoTime() > deadline || !scope.isActive }, counter)
-                } catch (_: IOException) {
-                    // μία σύνδεση απέτυχε ή κόπηκε στο τέλος· οι υπόλοιπες συνεχίζουν
+                val stop = { System.nanoTime() > deadline || !scope.isActive }
+                var failures = 0
+                while (!stop() && failures < 4) {
+                    try {
+                        worker(stop, counter)
+                    } catch (e: HttpStatusException) {
+                        lastError.set(e)
+                        if (e.code == 429 || e.code == 403) break   // ο server είπε "φτάνει": δεν επιμένουμε
+                        failures++
+                        delay(500)
+                    } catch (e: IOException) {
+                        if (stop()) break                 // κόπηκε επειδή τελείωσε ο χρόνος: φυσιολογικό
+                        lastError.set(e)
+                        failures++
+                        delay(500)                        // μικρή παύση και ξαναδοκιμάζει
+                    }
                 }
             }
         }
@@ -131,8 +150,19 @@ object NetTools {
         }
         jobs.forEach { it.cancel() }
 
-        if (samples.size < 4) throw IOException("η σύνδεση διακόπηκε")
+        if (samples.size < 4 || counter.get() == 0L) throw IOException(explain(lastError.get()))
         stableAverage(samples)
+    }
+
+    /** Κατανοητή εξήγηση για το γιατί απέτυχε μια μέτρηση. */
+    private fun explain(e: IOException?): String = when {
+        e is HttpStatusException && e.code == 429 ->
+            "η Cloudflare περιόρισε προσωρινά τα τεστ (πολλά αιτήματα). Δοκίμασε ξανά σε λίγα λεπτά"
+        e is HttpStatusException -> "ο server απάντησε με σφάλμα ${e.code}"
+        e is java.net.UnknownHostException -> "δεν βρέθηκε ο server (πρόβλημα DNS ή χωρίς ίντερνετ)"
+        e is java.net.SocketTimeoutException -> "ο server δεν απάντησε εγκαίρως"
+        e != null -> "σφάλμα σύνδεσης: ${e.message ?: e.javaClass.simpleName}"
+        else -> "δεν ήρθαν δεδομένα από τον server"
     }
 
     /** Μέσος όρος των δειγμάτων από το 30ό έως το 90ό εκατοστημόριο (κόβει βυθίσματα και αιχμές). */
@@ -149,6 +179,8 @@ object NetTools {
         while (!stop()) {
             val conn = open(DOWN_URL + DOWN_REQUEST_BYTES)
             try {
+                val code = conn.responseCode
+                if (code != 200) throw HttpStatusException(code)
                 conn.inputStream.use { input ->
                     while (!stop()) {
                         val n = input.read(buf)
@@ -183,7 +215,8 @@ object NetTools {
                         counter.addAndGet(n.toLong())
                     }
                 }
-                conn.responseCode                      // ο server τα παρέλαβε
+                val code = conn.responseCode           // ο server τα παρέλαβε
+                if (code >= 400) throw HttpStatusException(code)
             } finally {
                 conn.disconnect()
             }

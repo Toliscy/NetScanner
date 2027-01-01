@@ -401,6 +401,9 @@ class ScanViewModel(app: Application) : AndroidViewModel(app) {
                 speed { it.copy(downMbps = down, liveMbps = null, phase = "Αποστολή") }
                 val up = NetTools.upload { live -> speed { it.copy(liveMbps = live) } }
                 speed { it.copy(upMbps = up, liveMbps = null, phase = null, running = false) }
+                if (_state.value.speed.server == null) {    // αν δεν βρέθηκε στην αρχή, μία ακόμα προσπάθεια
+                    NetTools.serverName()?.let { name -> speed { it.copy(server = name) } }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
